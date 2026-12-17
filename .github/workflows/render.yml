@@ -83,7 +83,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
-            - name: 7c. Kirim video hasil render ke Telegram
+      - name: 7c. Kirim video hasil render ke Telegram
         if: success()
         run: |
           if [ -f "output/shorts_final.mp4" ]; then
@@ -91,19 +91,18 @@ jobs:
             RESPONSE=$(curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendVideo" \
               -F "chat_id=${TELEGRAM_CHAT_ID}" \
               -F "video=@output/shorts_final.mp4" \
-              -F "caption=✅ Video motion-shorts-bot selesai dirender!" \
+              -F "caption=Video motion-shorts-bot selesai dirender" \
               -F "supports_streaming=true")
             echo "Respon Telegram: $RESPONSE"
           else
             echo "[WARN] File output/shorts_final.mp4 tidak ditemukan."
           fi
 
-
       - name: 8. Kirim notifikasi error ke Telegram jika gagal
         if: failure()
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          MESSAGE="❌ Render motion-shorts-bot GAGAL!%0A%0ACek log error di sini:%0A${RUN_URL}"
+          MESSAGE="Render motion-shorts-bot GAGAL!%0A%0ACek log error di sini:%0A${RUN_URL}"
           curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             -d "chat_id=${TELEGRAM_CHAT_ID}" \
             -d "text=${MESSAGE}" \

@@ -77,6 +77,29 @@ jobs:
           echo "Menjalankan mode='$MODE' untuk topik='$TOPIC'"
           python run_once.py --mode "$MODE" --topic "$TOPIC"
 
+               - name: 7b. Upload video sebagai Artifact (bisa diunduh di GitHub)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shorts-final-video
+          path: output/shorts_final.mp4
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: 7c. Kirim video hasil render ke Telegram
+        if: success()
+        run: |
+          if [ -f "output/shorts_final.mp4" ]; then
+            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendVideo" \
+              -F "chat_id=${TELEGRAM_CHAT_ID}" \
+              -F "video=@output/shorts_final.mp4" \
+              -F "caption=✅ Video motion-shorts-bot selesai dirender!" \
+              -F "supports_streaming=true"
+          else
+            echo "[WARN] File output/shorts_final.mp4 tidak ditemukan."
+          fi
+
+
       - name: 8. Kirim notifikasi error ke Telegram jika gagal
         if: failure()
         run: |

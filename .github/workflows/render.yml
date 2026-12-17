@@ -1,39 +1,88 @@
-name: Render Motion Graphics 9:16
+name: Render Motion Shorts Bot
 
 on:
   workflow_dispatch:
     inputs:
       topic:
-        description: "Topik video"
+        description: "Topik video pendek 9:16"
         required: true
-      chat_id:
-        description: "Telegram Chat ID"
-        required: true
+        type: string
+      mode:
+        description: "Perintah mode (buat / kutipan / auto)"
+        required: false
+        default: "buat"
+        type: string
+  repository_dispatch:
+    types: [render_shorts]
+
+# Cegah 2 render jalan bersamaan jika tidak sengaja terkirim 2x dari Telegram
+concurrency:
+  group: render-shorts-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   render:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      # Pastikan Python langsung menampilkan log tanpa buffer
+      PYTHONUNBUFFERED: "1"
+
     steps:
-      - name: Checkout repo
+      - name: 1. Checkout repositori
         uses: actions/checkout@v4
 
-      - name: Setup Python 3.11
+      - name: 2. Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
-      - name: Install dependencies
+      - name: 3. Install FFmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-          pip install -q playwright edge-tts google-genai requests
-          playwright install chromium
-          playwright install-deps chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
 
-      - name: Run Motion Graphics Pipeline
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          TOPIC: ${{ github.event.inputs.topic }}
-          CHAT_ID: ${{ github.event.inputs.chat_id }}
-        run: python run_once.py
+      - name: 4. Cache model Faster-Whisper & HuggingFace
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+          key: whisper-cache-${{ runner.os }}-base-v1
+          restore-keys: |
+            whisper-cache-${{ runner.os }}-
+
+      - name: 5. Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install google-genai edge-tts faster-whisper pillow requests
+          fi
+
+      - name: 6. Siapkan folder temp & assets
+        run: |
+          mkdir -p temp output assets/characters
+
+      - name: 7. Jalankan Pipeline Render
+        id: run_pipeline
+        run: |
+          TOPIC="${{ github.event.inputs.topic || github.event.client_payload.topic || 'Fakta unik sains singkat' }}"
+          MODE="${{ github.event.inputs.mode || github.event.client_payload.mode || 'buat' }}"
+          echo "Menjalankan mode='$MODE' untuk topik='$TOPIC'"
+          python run_once.py --mode "$MODE" --topic "$TOPIC"
+
+      - name: 8. Kirim notifikasi error ke Telegram jika gagal
+        if: failure()
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          MESSAGE="❌ Render motion-shorts-bot GAGAL!%0A%0ACek log error di sini:%0A${RUN_URL}"
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            -d "text=${MESSAGE}" \
+            -d "disable_web_page_preview=true" || true

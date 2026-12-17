@@ -1,0 +1,5 @@
+google-genai
+   edge-tts
+   faster-whisper
+   pillow
+   requests

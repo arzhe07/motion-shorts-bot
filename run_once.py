@@ -1,137 +1,187 @@
-import os, json, re, time, asyncio, subprocess, requests
-from google import genai
-import edge_tts
-from playwright.async_api import async_playwright
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict
 
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-TOPIC = os.environ["TOPIC"]
-CHAT_ID = os.environ["CHAT_ID"]
+from asset_loader import prepare_scene_assets
 
-client = genai.Client(api_key=GEMINI_API_KEY)
-FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+# Gunakan SDK modern google-genai
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None
+    types = None
 
-def normalize_tts(text: str) -> str:
-    clean = re.sub(r"[*_`#]", "", text).strip()
-    for pat, rep in {
-        r"\bAI\b": "E Ai", r"\bCanva\b": "Kanva", r"\bCapCut\b": "Kapkat",
-        r"\bYouTube\b": "Yutub", r"\bTikTok\b": "Tik Tok", r"\bHP\b": "Hape"
-    }.items():
-        clean = re.sub(pat, rep, clean, flags=re.IGNORECASE)
-    return clean
 
-def ask_json(prompt: str) -> dict:
-    last_err = None
-    for m in FALLBACK_MODELS:
-        for _ in range(2):
-            try:
-                r = client.models.generate_content(
-                    model=m, contents=prompt,
-                    config={"response_mime_type": "application/json", "temperature": 0.75}
-                )
-                return json.loads(r.text.strip())
-            except Exception as e:
-                last_err = e
-                time.sleep(2)
-    raise RuntimeError(f"Gemini error: {last_err}")
+SYSTEM_PROMPT = """
+Kamu adalah Visual Director untuk video pendek vertikal 9:16 (YouTube Shorts/TikTok/Reels).
+Tugasmu mengubah topik menjadi JSON scene_plan dengan aturan:
+1. Kembalikan HANYA JSON valid tanpa markdown backticks.
+2. Buat 6 sampai 8 scenes dengan total durasi baca sekitar 45-55 detik.
+3. Scene pertama (role: "hook") wajib memancing rasa penasaran ("Hah, masa sih...").
+4. Scene terakhir (role: "payoff_cta") wajib menjawab janji hook dan menutup dengan pertanyaan komentar.
+5. Gunakan character_pose HANYA dari: ["normal", "shocked", "pointing", "thinking", "smiling"].
+6. Gunakan camera_motion HANYA dari: ["zoom_in_fast", "zoom_in_slow", "zoom_out_slow", "pan_up_slow"].
+7. Setiap bg_prompt ditulis dalam bahasa Inggris, gaya ilustrasi minimalis, rasio 9:16, dan WAJIB diakhiri "no text".
+8. Selalu isi bg_fallback_gradient dengan 2 warna hex gelap yang sesuai mood cerita.
+"""
 
-async def make_tts(text: str, out_path: str, voice: str = "id-ID-ArdiNeural"):
-    comm = edge_tts.Communicate(normalize_tts(text), voice, rate="+8%", pitch="+0Hz")
-    await comm.save(out_path)
 
-def get_dur(path: str) -> float:
-    return float(subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", path
-    ]).decode().strip())
+def build_offline_fallback(topic: str, mode: str) -> Dict[str, Any]:
+    """Scene plan darurat jika Gemini API gagal terus (503/429)."""
+    return {
+        "meta": {
+            "title": topic,
+            "topic": topic,
+            "mode": mode,
+            "aspect_ratio": "9:16",
+            "width": 1080,
+            "height": 1920,
+            "fps": 30,
+            "voice": "id-ID-ArdiNeural",
+            "bgm_mood": "mysterious_ambient",
+            "bgm_volume": 0.12,
+        },
+        "global_style": {
+            "font_family": "Montserrat-ExtraBold",
+            "caption_primary_color": "#FFFFFF",
+            "caption_highlight_color": "#FFD60A",
+            "accent_color": "#FF595E",
+            "default_bg_fallback": ["#0F172A", "#1E293B"],
+        },
+        "scenes": [
+            {
+                "scene_id": 1,
+                "role": "hook",
+                "narration": f"Hah, masa sih ada fakta menarik tentang {topic} yang jarang dibahas?",
+                "visual": {
+                    "bg_type": "gradient",
+                    "bg_prompt": "",
+                    "bg_fallback_gradient": ["#1A1025", "#2D1B4E"],
+                    "camera_motion": "zoom_in_fast",
+                    "character_pose": "shocked",
+                    "character_position": "center_bottom",
+                },
+                "caption_style": {"emphasis_words": ["fakta menarik"]},
+                "transition_out": "fade",
+            },
+            {
+                "scene_id": 2,
+                "role": "payoff_cta",
+                "narration": f"Intinya, {topic} punya sisi mengejutkan yang bikin kita mikir ulang. Menurutmu gimana? Tulis di komentar!",
+                "visual": {
+                    "bg_type": "gradient",
+                    "bg_prompt": "",
+                    "bg_fallback_gradient": ["#0F2027", "#203A43"],
+                    "camera_motion": "zoom_out_slow",
+                    "character_pose": "smiling",
+                    "character_position": "center_bottom",
+                },
+                "caption_style": {"emphasis_words": ["komentar"]},
+                "transition_out": "none",
+            },
+        ],
+    }
 
-async def record_html(html_path: str, total_dur: float, out_dir: str) -> str:
-    os.makedirs(out_dir, exist_ok=True)
-    async with async_playwright() as p:
-        browser = await p.chromium.launch()
-        ctx = await browser.new_context(
-            viewport={"width": 1080, "height": 1920},
-            record_video_dir=out_dir,
-            record_video_size={"width": 1080, "height": 1920}
+
+def is_retryable_error(exc: Exception) -> bool:
+    """Deteksi error sementara seperti 503, 429, overload, atau timeout."""
+    msg = str(exc).upper()
+    keywords = ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "TIMEOUT", "OVERLOADED")
+    return any(k in msg for k in keywords)
+
+
+def generate_scene_plan_with_retry(
+    topic: str,
+    mode: str,
+    max_retries: int = 3,
+    base_delay: int = 4,
+) -> Dict[str, Any]:
+    """Panggil Gemini API untuk membuat scene_plan JSON dengan retry & backoff."""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
+    if not api_key or genai is None:
+        print("[WARN] GEMINI_API_KEY kosong atau google-genai belum terpasang. Pakai fallback offline.")
+        return build_offline_fallback(topic, mode)
+
+    client = genai.Client(api_key=api_key)
+    user_prompt = f"Mode: {mode}\nTopik: {topic}\nBuatkan JSON scene_plan lengkap sekarang."
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            print(f"[INFO] Memanggil Gemini ({model_name}) percobaan {attempt}/{max_retries}...")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    temperature=0.7,
+                ),
+            )
+            raw_text = (response.text or "").strip()
+            data = json.loads(raw_text)
+            if "scenes" not in data or not isinstance(data["scenes"], list):
+                raise ValueError("Struktur JSON tidak memiliki list 'scenes'.")
+            return data
+
+        except Exception as exc:
+            print(f"[WARN] Percobaan {attempt} gagal: {exc}")
+            if attempt < max_retries and is_retryable_error(exc):
+                sleep_sec = base_delay * (2 ** (attempt - 1))
+                print(f"[INFO] Menunggu {sleep_sec} detik sebelum retry...")
+                time.sleep(sleep_sec)
+            else:
+                break
+
+    print("[WARN] Semua percobaan Gemini gagal. Menggunakan fallback offline.")
+    return build_offline_fallback(topic, mode)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Runner satu kali untuk motion-shorts-bot")
+    parser.add_argument("--mode", default="buat", help="Mode perintah: buat / kutipan / auto")
+    parser.add_argument("--topic", required=True, help="Topik video pendek 9:16")
+    parser.add_argument("--plan-out", default="scene_plan.json", help="Path output JSON scene plan")
+    parser.add_argument("--temp-dir", default="temp", help="Folder sementara aset media")
+    args = parser.parse_args()
+
+    print(f"[START] mode={args.mode} | topic={args.topic}")
+
+    # 1. Buat scene_plan.json lewat Gemini API (dengan retry 503/429)
+    scene_plan = generate_scene_plan_with_retry(topic=args.topic, mode=args.mode)
+    plan_path = Path(args.plan_out)
+    plan_path.write_text(json.dumps(scene_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[INFO] Scene plan tersimpan di {plan_path}")
+
+    # 2. Siapkan aset background (otomatis fallback gradien jika download gagal)
+    prepared_scenes = prepare_scene_assets(
+        scene_plan_path=str(plan_path),
+        output_dir=args.temp_dir,
+    )
+    print(f"[INFO] Berhasil menyiapkan {len(prepared_scenes)} aset scene di '{args.temp_dir}/'")
+
+    # 3. Sambungkan ke pipeline_media.py (jika sudah tersedia)
+    try:
+        from pipeline_media import render_video_job
+
+        print("[INFO] Menjalankan render_video_job...")
+        output_video = render_video_job(
+            scene_plan=scene_plan,
+            scenes=prepared_scenes,
+            output_dir="output",
         )
-        page = await ctx.new_page()
-        await page.goto(f"file://{os.path.abspath(html_path)}")
-        await asyncio.sleep(total_dur + 0.6)
-        v_path = await page.video.path()
-        await ctx.close()
-        await browser.close()
-        return v_path
+        print(f"[DONE] Video berhasil dirender: {output_video}")
+    except ImportError:
+        print("[INFO] Modul pipeline_media.render_video_job belum ditemukan; berhenti di tahap persiapan aset.")
 
-def send_telegram_video(mp4_path: str, caption: str):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendVideo"
-    with open(mp4_path, "rb") as f:
-        requests.post(url, data={"chat_id": CHAT_ID, "caption": caption}, files={"video": f}, timeout=120)
+    return 0
 
-async def main():
-    prompt = f"""Buat JSON video storytelling vertikal 40-55 detik tentang: "{TOPIC}".
-Gaya bahasa mengalir, santai, tajam, dan tuntas tanpa menggantung.
-Jumlah adegan bebas sesuai kebutuhan cerita (disarankan 5-8 adegan).
-Untuk setiap adegan, pilih `type` dari komponen UI yang sudah ada:
-"stat" | "compare" | "terminal" | "meter" | "checklist" | "quote"
-
-Kembalikan JSON persis format:
-{{
-  "voice": "id-ID-ArdiNeural",
-  "scenes": [
-    {{
-      "tag": "BABAK 1 • HOOK",
-      "headline": "Kalimat pendek maks 6 kata",
-      "highlight": "1-2 kata dari headline",
-      "type": "stat",
-      "stat_value": "80%",
-      "card_title": "Judul Kartu",
-      "items": ["Poin 1", "Poin 2", "Poin 3"],
-      "narration": "Kalimat narasi mengalir untuk adegan ini."
-    }}
-  ]
-}}"""
-
-    data = ask_json(prompt)
-    scenes = data["scenes"]
-    voice = data.get("voice", "id-ID-ArdiNeural")
-
-    os.makedirs("temp", exist_ok=True)
-    audio_files, durs = [], []
-    for i, sc in enumerate(scenes):
-        af = f"temp/a_{i}.mp3"
-        await make_tts(sc["narration"], af, voice)
-        audio_files.append(af)
-        d = get_dur(af)
-        durs.append(d)
-        sc["dur"] = round(d, 3)
-
-    with open("temp/concat.txt", "w") as f:
-        for af in audio_files:
-            f.write(f"file '{os.path.abspath(af)}'\n")
-    merged_audio = "temp/full_audio.mp3"
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "temp/concat.txt",
-        "-c", "copy", merged_audio
-    ], check=True)
-
-    with open("template.html", "r", encoding="utf-8") as f:
-        tpl = f.read()
-    html_out = "temp/render.html"
-    with open(html_out, "w", encoding="utf-8") as f:
-        f.write(tpl.replace("__SCENES_JSON__", json.dumps(scenes, ensure_ascii=False)))
-
-    total_dur = sum(durs)
-    webm_path = await record_html(html_out, total_dur, "temp/webm")
-
-    final_mp4 = "temp/output.mp4"
-    subprocess.run([
-        "ffmpeg", "-y", "-i", webm_path, "-i", merged_audio,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "128k", "-pix_fmt", "yuv420p",
-        "-shortest", final_mp4
-    ], check=True)
-
-    send_telegram_video(final_mp4, f"Selesai! {TOPIC}\n({len(scenes)} adegan | {total_dur:.1f}s)")
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(main())

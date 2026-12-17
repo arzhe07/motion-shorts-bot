@@ -1,0 +1,39 @@
+name: Render Motion Graphics 9:16
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Topik video"
+        required: true
+      chat_id:
+        description: "Telegram Chat ID"
+        required: true
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install -q playwright edge-tts google-genai requests
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run Motion Graphics Pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TOPIC: ${{ github.event.inputs.topic }}
+          CHAT_ID: ${{ github.event.inputs.chat_id }}
+        run: python run_once.py
